@@ -6,7 +6,7 @@ import { applyCloaking } from "../../utils/claudeCloaking.js";
 import { resolveSessionId } from "../../utils/sessionManager.js";
 import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
 import { PROVIDERS } from "../../providers/index.js";
-import { getCapabilitiesForModel } from "../../providers/capabilities.js";
+import { getCapabilitiesForModel, claudeSupportsAdaptiveThinking } from "../../providers/capabilities.js";
 import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 
 // Check if message has valid non-empty content
@@ -81,8 +81,19 @@ export function fixToolUseOrdering(messages) {
   return merged;
 }
 
-// Models that reject thinking.type "adaptive" + output_config.effort (Opus 4.5+/Sonnet 4.6+ only)
-const ADAPTIVE_THINKING_UNSUPPORTED = /haiku/i;
+// Which models reject thinking.type "adaptive" + output_config.effort is decided
+// in providers/capabilities.js, so the passthrough path below and the translated
+// path (concerns/thinkingUnified.js) cannot disagree. This used to be a local
+// /haiku/i test, which let a native-format client send adaptive to any non-Haiku
+// pre-4.6 model — claude-sonnet-4, claude-opus-4.1 — and take the 400.
+// Anchored to the id (after any vendor prefix) so the other anthropic-compatible
+// upstreams that reach this function — deepseek, the Claude-native MiMo alias —
+// keep passing the client's body through untouched.
+const CLAUDE_ID_RE = /(^|\/)claude/i;
+
+function rejectsAdaptiveThinking(model) {
+  return CLAUDE_ID_RE.test(model || "") && !claudeSupportsAdaptiveThinking(model);
+}
 
 function handlesThinkingBlocks(provider) {
   return provider === "claude" || provider?.startsWith("anthropic-compatible") || provider === "deepseek";
@@ -105,19 +116,20 @@ function buildThinkingPlaceholder(provider) {
 
 // Normalize a native Claude passthrough body to match Anthropic Messages API spec.
 // Newer Cowork/Claude Code clients emit beta-only shapes that OAuth endpoints reject:
-// 1. thinking.type "adaptive" → unsupported on Haiku
-// 2. output_config.effort → unsupported on Haiku
+// 1. thinking.type "adaptive" → unsupported before the 4.6 generation
+// 2. output_config.effort → unsupported before the 4.6 generation
 // 3. role "system" messages (mid-conversation-system beta) → only top-level system is allowed
 export function normalizeClaudePassthrough(body, model = "") {
   if (!body || typeof body !== "object") return body;
+  const noAdaptive = rejectsAdaptiveThinking(model);
 
   // 1. Downgrade adaptive thinking for models that don't support it
-  if (body.thinking?.type === "adaptive" && ADAPTIVE_THINKING_UNSUPPORTED.test(model)) {
+  if (body.thinking?.type === "adaptive" && noAdaptive) {
     body.thinking = { type: "enabled", budget_tokens: 10000 };
   }
 
   // 2. Strip effort param for models that don't support it (keep other output_config fields)
-  if (ADAPTIVE_THINKING_UNSUPPORTED.test(model) && body.output_config?.effort != null) {
+  if (noAdaptive && body.output_config?.effort != null) {
     delete body.output_config.effort;
     if (Object.keys(body.output_config).length === 0) delete body.output_config;
   }

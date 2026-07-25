@@ -26,6 +26,49 @@ describe("normalizeClaudePassthrough — haiku adaptive thinking (docs 11 §1)",
   });
 });
 
+// Which models take adaptive thinking is now decided by capabilities.js for both
+// the passthrough and the translated path. The local /haiku/i test this replaced
+// only downgraded Haiku, so a native-format client could send adaptive to any
+// other pre-4.6 model and get Anthropic's 400 back.
+describe("normalizeClaudePassthrough — adaptive thinking by generation", () => {
+  const downgraded = { type: "enabled", budget_tokens: 10000 };
+
+  it("downgrades adaptive on pre-4.6 models that are not haiku", () => {
+    for (const model of ["claude-sonnet-4", "claude-opus-4.1", "claude-opus-4-5-thinking"]) {
+      const out = normalizeClaudePassthrough({ thinking: { type: "adaptive" } }, model);
+      expect(out.thinking, model).toEqual(downgraded);
+    }
+  });
+
+  it("strips output_config.effort alongside the downgrade, keeping other fields", () => {
+    const out = normalizeClaudePassthrough(
+      { thinking: { type: "adaptive" }, output_config: { effort: "high", verbosity: "low" } },
+      "claude-sonnet-4.5",
+    );
+    expect(out.output_config).toEqual({ verbosity: "low" });
+  });
+
+  it("keeps adaptive on 4.6+ regardless of how the id spells the generation", () => {
+    for (const model of ["claude-opus-4-6-thinking", "claude46opus", "claude-opus-5", "claude-fable-5"]) {
+      const out = normalizeClaudePassthrough(
+        { thinking: { type: "adaptive" }, output_config: { effort: "high" } },
+        model,
+      );
+      expect(out.thinking, model).toEqual({ type: "adaptive" });
+      expect(out.output_config, model).toEqual({ effort: "high" });
+    }
+  });
+
+  // Other anthropic-compatible upstreams reach this function too; their bodies
+  // are the client's to shape, not ours.
+  it("leaves non-Claude ids untouched", () => {
+    for (const model of ["deepseek-chat", "mimo-v2.5-pro-claude", ""]) {
+      const out = normalizeClaudePassthrough({ thinking: { type: "adaptive" } }, model);
+      expect(out.thinking, model).toEqual({ type: "adaptive" });
+    }
+  });
+});
+
 describe("parseDataUri / encodeDataUri (docs 11 §4)", () => {
   it("parses a base64 data uri", () => {
     expect(parseDataUri("data:image/png;base64,AAAB")).toEqual({ mimeType: "image/png", base64: "AAAB" });

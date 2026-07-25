@@ -5,6 +5,8 @@
 //   2. MODEL_CAPABILITIES[model]               — canonical exact id (handles exceptions)
 //   3. PATTERN_CAPABILITIES                     — glob match, ordered specific -> generic
 //   4. DEFAULT_CAPABILITIES                     — safe floor (always returned)
+// A PATTERN entry may carry `resolve(id)` instead of static `caps` when one
+// family's capabilities are a function of the id (Claude — see below).
 //
 // ── HOW TO ADD / UPDATE A MODEL ──────────────────────────────────────
 // Authoritative data source: https://models.dev/api.json (145 providers, 4000+
@@ -18,6 +20,10 @@
 //   • If it is an exception (pattern would mis-match) -> add an exact entry to
 //     MODEL_CAPABILITIES (only the fields that differ from DEFAULT).
 //   • If a whole new family -> add an ordered PATTERN (specific before generic).
+//   • Claude is the exception: nothing to add. Its caps are derived from the
+//     generation in the id (resolveClaudeCapabilities), so new releases resolve
+//     without a code change. Only edit that function if Anthropic changes the
+//     thinking protocol again, not when a model ships.
 // NOTE: models.dev has NO "search" flag (web search is a runtime tool, not a
 // model spec); set `search` from vendor docs (Claude 4.x+, GPT-5.x/4o, Gemini
 // 2.0+, Grok, Perplexity). Verify with: curl -s https://models.dev/api.json
@@ -71,21 +77,7 @@ export function capabilitiesFromServiceKind(kind) {
  * otherwise mis-match. Only declare deltas vs DEFAULT.
  */
 export const MODEL_CAPABILITIES = {
-  // Claude 4.6/4.7/4.8 and Kiro Sonnet 5 have 1M context + adaptive thinking (override generic claude pattern)
-  "claude-opus-4.6":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4.7":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4-7":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4.8":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4-6":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4-8":   { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4.8-thinking": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-opus-4-8-thinking": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-4.6": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-4-6": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-5": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-5-thinking": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-5-agentic": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
-  "claude-sonnet-5-thinking-agentic": { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
+  // Claude is resolved by generation (see resolveClaudeCapabilities) — no per-id entries.
 
   // Gemini image-gen / OpenAI image / xai image variants
   "gpt-image-1":       { imageOutput: true, tools: false },
@@ -113,12 +105,101 @@ const KIRO_GPT_5_6_CAPABILITIES = { vision: true, reasoning: true, search: true,
 const CODEX_GPT_56_SOL_CAPS  = { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 372000, maxOutput: 128000 };
 const CODEX_GPT_56_DEFAULT_CAPS = { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 272000, maxOutput: 128000 };
 
-// The 4.6+ Claude generation: adaptive thinking, 1M context, 128k output. Shared by the
-// patterns below so an unlisted variant (claude-opus-4.8-fast, anthropic/claude-sonnet-5,
-// …) inherits the family's real limits instead of dropping to the 200k/64k floor —
-// maxOutput is a clamp ceiling (translator/formats/claude.js), so a stale value silently
-// caps these models at half their output budget.
+// ── Claude: resolved by generation, not enumerated ───────────────────────────
+//
+// Anthropic gates the thinking wire format on the model generation: 4.6+ takes
+// thinking:{type:"adaptive"} + output_config.effort and rejects thinking:{type:
+// "enabled"} outright, 4.5 and older take the budget shape. The generation is in
+// the model id — but every provider spells it differently:
+//
+//   claude-opus-4.6              dotted
+//   claude-opus-4-6-thinking     dashed              (Copilot, Antigravity)
+//   claude46opus                 glued               (Cursor)
+//   claude-4.6-opus-max          generation first    (Cursor)
+//   claude-3-5-sonnet-20241022   legacy order + release-date suffix
+//   claude-fable-5               codename line, generation not in the id
+//
+// Enumerating those spellings as patterns has failed on every release: a new id
+// matches none of them, falls through to the generic "*claude*sonnet*" catch-all,
+// and that catch-all necessarily describes the PREVIOUS generation — so the
+// newest model always gets the oldest behaviour. Parsing the generation instead
+// means "unknown" resolves to the current one, which is both the more likely
+// answer and the cheaper failure: a too-new format is rejected loudly by
+// Anthropic, while a too-old one 400s on every thinking request AND silently
+// halves max_tokens (maxOutput is a clamp ceiling, see translator/formats/claude.js).
 const CLAUDE_4_6_PLUS_CAPABILITIES = { vision: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 };
+const CLAUDE_LEGACY_CAPABILITIES   = { vision: true, reasoning: true, search: true, thinkingFormat: "claude-budget" };
+
+// First generation that speaks adaptive thinking, as [major, minor].
+const CLAUDE_ADAPTIVE_SINCE = [4, 6];
+
+// Claude 3 and older carry no extended thinking at all (the old "*claude-3*" entry).
+const CLAUDE_3_CAPABILITIES = { vision: true };
+
+const CLAUDE_FAMILY_RE   = /opus|sonnet|haiku/;
+// A codename line ("claude-fable-5", "claude-mythos-1") — a word, not a number,
+// directly after the "claude" prefix. Their trailing digit counts releases in
+// that line, not the Claude generation, and every such line postdates 4.6.
+// Requiring the "claude" prefix keeps non-Anthropic ids that merely end in
+// "-claude" (e.g. the Claude-native MiMo alias) out of this branch.
+const CLAUDE_CODENAME_RE = /^claude[-_.]?[a-z]/;
+// Two exceptions to the codename rule, both retired long before 4.6: a bare
+// "claude-3", and the pre-3 ids whose prefix looks like a codename. Naming them
+// is safe in a way that naming new models is not — the past is a closed set.
+const CLAUDE_3_RE        = /^claude[-_.]?3/;
+const CLAUDE_RETIRED_RE  = /^claude[-_.]?(instant|v\d)/;
+// Release-date suffixes are not version numbers: claude-opus-4-20250514 is 4.0.
+const CLAUDE_DATE_RE     = /20\d{6}/g;
+// Leading capture tells a glued generation ("claude46opus" → 4.6) from a
+// separated one ("claude-opus-4-6" → 4.6, "claude-sonnet-5" → 5).
+const CLAUDE_VERSION_RE  = /(^|[^0-9])(\d+)(?:[.\-_](\d+))?/;
+
+/** Parse the Claude generation out of a model id → [major, minor], or null. */
+export function parseClaudeGeneration(model) {
+  const m = CLAUDE_VERSION_RE.exec(String(model).toLowerCase().replace(CLAUDE_DATE_RE, ""));
+  if (!m) return null;
+  const [, before, major, minor] = m;
+  if (/[a-z]/.test(before) && major.length > 1) return [Number(major[0]), Number(major.slice(1))];
+  return [Number(major), minor ? Number(minor) : 0];
+}
+
+/**
+ * Capabilities for any claude-* id, from its generation.
+ * Exported for tests; call getCapabilitiesForModel() in product code.
+ */
+export function resolveClaudeCapabilities(model) {
+  const raw = String(model || "").toLowerCase();
+  // The pattern loop already hands us a stripped id; strip again so the function
+  // is also correct when called directly with "anthropic/claude-fable-5".
+  const id = raw.includes("/") ? raw.split("/").pop() : raw;
+
+  if (!CLAUDE_FAMILY_RE.test(id)) {
+    // No opus/sonnet/haiku to hang a generation off: a codename line, a retired
+    // id, or something that merely contains "claude" and belongs on the floor.
+    if (CLAUDE_3_RE.test(id)) return CLAUDE_3_CAPABILITIES;
+    if (CLAUDE_RETIRED_RE.test(id)) return CLAUDE_LEGACY_CAPABILITIES;
+    return CLAUDE_CODENAME_RE.test(id) ? CLAUDE_4_6_PLUS_CAPABILITIES : CLAUDE_LEGACY_CAPABILITIES;
+  }
+
+  const gen = parseClaudeGeneration(id);
+  if (!gen) return CLAUDE_4_6_PLUS_CAPABILITIES;  // unversioned alias → current generation
+  const [major, minor] = gen;
+  const [minMajor, minMinor] = CLAUDE_ADAPTIVE_SINCE;
+  // Compared as a tuple, not a float, so a future 4.10 sorts above 4.6.
+  return major > minMajor || (major === minMajor && minor >= minMinor)
+    ? CLAUDE_4_6_PLUS_CAPABILITIES
+    : CLAUDE_LEGACY_CAPABILITIES;
+}
+
+/**
+ * Whether a model takes thinking:{type:"adaptive"} + output_config.effort.
+ * Single source of truth for both the translated path (thinkingUnified reads
+ * thinkingFormat) and the native passthrough path (translator/formats/claude.js),
+ * which used to carry its own /haiku/ rule and disagreed with this table.
+ */
+export function claudeSupportsAdaptiveThinking(model) {
+  return resolveClaudeCapabilities(model).thinkingFormat === "claude-adaptive";
+}
 
 /**
  * Provider-specific capability overrides. Keyed by provider alias/id.
@@ -186,25 +267,8 @@ export const PROVIDER_CAPABILITIES = {
  * a broad family pattern swallowing an exception (e.g. glm-4.6v vs glm-5).
  */
 export const PATTERN_CAPABILITIES = [
-  // ── Claude (4.6+ = adaptive thinking; older/haiku = budget) ──────
-  { pattern: "*claude*opus-4.6*",   caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*opus-4.7*",   caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*opus-4.8*",   caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*opus-5*",     caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*sonnet-4.6*", caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*sonnet-4.7*", caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*sonnet-5*",   caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  // fable / mythos are newer than 4.6, so they follow the 4.6+ adaptive rule above.
-  // Anthropic rejects thinking.type "enabled" on them outright ("... is not supported
-  // for this model. Use thinking.type.adaptive and output_config.effort"), so a budget
-  // format makes every thinking request 400.
-  { pattern: "*claude*fable*",  caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*mythos*", caps: CLAUDE_4_6_PLUS_CAPABILITIES },
-  { pattern: "*claude*haiku*",  caps: { vision: true, reasoning: true, search: true, thinkingFormat: "claude-budget" } },
-  { pattern: "*claude*opus*",   caps: { vision: true, reasoning: true, search: true, thinkingFormat: "claude-budget" } },
-  { pattern: "*claude*sonnet*", caps: { vision: true, reasoning: true, search: true, thinkingFormat: "claude-budget" } },
-  { pattern: "*claude-3*",      caps: { vision: true } },
-  { pattern: "*claude*",        caps: { vision: true, reasoning: true, search: true, thinkingFormat: "claude-budget" } },
+  // ── Claude — one entry; the generation in the id picks the caps ──
+  { pattern: "*claude*",        resolve: resolveClaudeCapabilities },
 
   // ── Gemini (all 2.0+ multimodal + google_search grounding, 1M ctx) ─
   { pattern: "*gemini*image*",  caps: { vision: true, imageOutput: true, contextWindow: 1048576 } },
@@ -337,11 +401,14 @@ export function getCapabilitiesForModel(provider, model) {
   if (MODEL_CAPABILITIES[baseModel]) return { ...DEFAULT_CAPABILITIES, ...MODEL_CAPABILITIES[baseModel] };
   if (MODEL_CAPABILITIES[model]) return { ...DEFAULT_CAPABILITIES, ...MODEL_CAPABILITIES[model] };
 
-  // 3. Pattern match (first match wins)
-  for (const { pattern, caps } of PATTERN_CAPABILITIES) {
-    if (matchPattern(pattern, baseModel) || matchPattern(pattern, model)) {
-      return { ...DEFAULT_CAPABILITIES, ...caps };
-    }
+  // 3. Pattern match (first match wins). An entry may carry `resolve(id)`
+  //    instead of static `caps` when one family needs the id parsed (Claude).
+  for (const { pattern, caps, resolve } of PATTERN_CAPABILITIES) {
+    const matched = matchPattern(pattern, baseModel) ? baseModel
+      : matchPattern(pattern, model) ? model
+        : null;
+    if (matched === null) continue;
+    return { ...DEFAULT_CAPABILITIES, ...(resolve ? resolve(matched) : caps) };
   }
 
   // 4. Floor

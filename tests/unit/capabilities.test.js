@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
+import {
+  getCapabilitiesForModel,
+  parseClaudeGeneration,
+  resolveClaudeCapabilities,
+} from "../../open-sse/providers/capabilities.js";
 
 describe("getCapabilitiesForModel", () => {
   const claudeSonnet5Expected = {
@@ -115,5 +119,87 @@ describe("4.6+ Claude limits reach unlisted variants", () => {
     const first = getCapabilitiesForModel("github", "claude-opus-4.8-fast");
     first.maxOutput = 1;
     expect(getCapabilitiesForModel("github", "claude-opus-4.8").maxOutput).toBe(128000);
+  });
+});
+
+// Claude capabilities come from the generation parsed out of the id rather than
+// from an enumerated pattern per release. These cover the spellings providers
+// actually ship, because each of them was a live 400 at some point.
+describe("parseClaudeGeneration", () => {
+  it("reads every spelling providers use for the generation", () => {
+    expect(parseClaudeGeneration("claude-opus-4.6")).toEqual([4, 6]);          // dotted
+    expect(parseClaudeGeneration("claude-opus-4-6-thinking")).toEqual([4, 6]); // dashed
+    expect(parseClaudeGeneration("claude46opus")).toEqual([4, 6]);             // glued
+    expect(parseClaudeGeneration("claude-4.6-opus-max")).toEqual([4, 6]);      // generation first
+    expect(parseClaudeGeneration("claude-3-5-sonnet-latest")).toEqual([3, 5]); // legacy order
+    expect(parseClaudeGeneration("claude-sonnet-5")).toEqual([5, 0]);          // no minor
+  });
+
+  it("does not mistake a release-date suffix for the generation", () => {
+    expect(parseClaudeGeneration("claude-opus-4-20250514")).toEqual([4, 0]);
+    expect(parseClaudeGeneration("claude-sonnet-4-5-20250929")).toEqual([4, 5]);
+    expect(parseClaudeGeneration("claude-3-5-sonnet-20241022")).toEqual([3, 5]);
+    expect(parseClaudeGeneration("claude-opus-5-20260724")).toEqual([5, 0]);
+  });
+
+  it("returns null when the id carries no generation", () => {
+    expect(parseClaudeGeneration("claude-opus")).toBeNull();
+  });
+});
+
+describe("resolveClaudeCapabilities", () => {
+  const adaptive = m => resolveClaudeCapabilities(m).thinkingFormat;
+
+  // Each of these resolved to the budget format before the generation was parsed:
+  // the dashed and glued spellings match none of the per-version patterns, so they
+  // fell through to "*claude*opus*" and 400'd on every thinking request.
+  it("puts alternate spellings of 4.6+ on the adaptive format", () => {
+    for (const model of [
+      "claude-opus-4-6-thinking",   // Copilot / Antigravity
+      "claude46opus", "claude46sonnetthinking", "claude-4.6-opus-max", // Cursor
+      "anthropic/claude-sonnet-4-6", "claude-opus-4.8-fast",
+    ]) {
+      expect(adaptive(model), model).toBe("claude-adaptive");
+    }
+  });
+
+  // The actual point of parsing: a model that does not exist yet still resolves.
+  it("gives an unreleased generation the current format instead of the oldest one", () => {
+    for (const model of ["claude-sonnet-6", "claude-opus-4.9", "claude-haiku-5", "claude-opus-4-10"]) {
+      expect(adaptive(model), model).toBe("claude-adaptive");
+    }
+    // 4.10 must sort above 4.6 — compared as a tuple, not as the float 4.1.
+    expect(resolveClaudeCapabilities("claude-opus-4-10").contextWindow).toBe(1000000);
+  });
+
+  it("keeps 4.5 and older on the budget format", () => {
+    for (const model of [
+      "claude-opus-4.5", "claude-opus-4-5-thinking", "claude-sonnet-4", "claude-opus-4.1",
+      "claude-haiku-4.5", "claude-4.5-opus-high", "claude-3-5-sonnet-20241022",
+    ]) {
+      expect(adaptive(model), model).toBe("claude-budget");
+    }
+  });
+
+  // Codename lines carry a line counter, not a generation — "claude-mythos-1" is
+  // newer than "claude-opus-4.5", so the number must not be read as one.
+  it("treats codename lines as the current generation", () => {
+    for (const model of ["claude-fable-5", "claude-mythos-1", "anthropic/claude-fable-5"]) {
+      expect(adaptive(model), model).toBe("claude-adaptive");
+    }
+  });
+
+  // A non-Anthropic model served over a Claude-native endpoint matches "*claude*"
+  // too. It must not inherit Anthropic's adaptive shape or its 1M/128k limits.
+  it("leaves ids that merely contain claude on the floor", () => {
+    const caps = getCapabilitiesForModel("xiaomi-tokenplan", "mimo-v2.5-pro-claude");
+    expect(caps.thinkingFormat).toBe("claude-budget");
+    expect(caps.contextWindow).toBe(200000);
+  });
+
+  it("keeps retired pre-4 ids off the adaptive format", () => {
+    expect(adaptive("claude-2")).toBe("claude-budget");
+    expect(adaptive("claude-instant-1.2")).toBe("claude-budget");
+    expect(getCapabilitiesForModel("claude", "claude-3").reasoning).toBe(false);
   });
 });
